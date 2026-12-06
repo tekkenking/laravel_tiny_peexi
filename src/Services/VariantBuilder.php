@@ -2,6 +2,8 @@
 
 namespace Tekkenking\TinyPeexi\Services;
 
+use Tekkenking\TinyPeexi\DTOs\AssetDto;
+use Tekkenking\TinyPeexi\DTOs\VariantBatchDto;
 use Tekkenking\TinyPeexi\DTOs\VariantDto;
 use Tekkenking\TinyPeexi\Exceptions\TinyPeexiException;
 
@@ -14,19 +16,46 @@ use Tekkenking\TinyPeexi\Exceptions\TinyPeexiException;
  *       ->format('webp')
  *       ->quality(85)
  *       ->generate();
+ *
+ * Pass the upload's asset id, TinyPeexi::variant($sha, $asset->id) or
+ * TinyPeexi::variant($asset), so the variant is made from that upload
+ * even when the same file was uploaded more than once.
  */
 class VariantBuilder
 {
+    /** The format sent when none is chosen. TinyPeexi's own default is png. */
+    public const DEFAULT_FORMAT = 'webp';
+
     protected TinyPeexiClient $client;
     protected string $sha;
     protected array $config;
     protected array $params = [];
+    protected ?string $assetId;
+    protected ?string $tenant;
 
-    public function __construct(TinyPeexiClient $client, string $sha, array $config)
+    /** The name TinyPeexi gave the variant last generated, used by url(). */
+    protected ?string $generatedName = null;
+
+    public function __construct(TinyPeexiClient $client, string $sha, array $config, ?string $assetId = null, ?string $tenant = null)
     {
         $this->client = $client;
         $this->sha = $sha;
         $this->config = $config;
+        $this->assetId = $assetId;
+        $this->tenant = $tenant;
+    }
+
+    /**
+     * Make the variant from this upload: its asset id, or the AssetDto.
+     */
+    public function forAsset(string|AssetDto $asset): static
+    {
+        $this->assetId = $asset instanceof AssetDto ? $asset->id : $asset;
+        if ($asset instanceof AssetDto) {
+            $this->tenant = $asset->tenant;
+        }
+
+        return $this;
     }
 
     // =========================================================================
@@ -460,26 +489,64 @@ class VariantBuilder
     /**
      * Generate multiple size variants in one call.
      *
+     * Kept for compatibility: batchResult() does the same and returns what
+     * TinyPeexi accepted, with each width's URL.
+     *
      * @param array $sizes Array of widths, e.g. [400, 800, 1200]
      * @param string|null $format Output format for all sizes
-     * @return void
      * @throws TinyPeexiException
      */
     public function batch(array $sizes, ?string $format = null): void
     {
-        $payload = [
-            'sha' => $this->sha,
-            'sizes' => implode(',', $sizes),
-        ];
+        $this->batchResult($sizes, $format);
+    }
 
-        if ($format) {
-            $payload['format'] = $format;
+    /**
+     * Ask for several widths at once, each with this builder's other
+     * transforms, and get back what TinyPeexi accepted and each width's URL.
+     * Accepted isn't ready: until a width is, its URL serves a fallback.
+     *
+     * @param array<int, int> $sizes Widths, e.g. [400, 800, 1200]
+     * @throws TinyPeexiException
+     */
+    public function batchResult(array $sizes, ?string $format = null): VariantBatchDto
+    {
+        $format = strtolower($format ?? $this->params['format'] ?? self::DEFAULT_FORMAT);
+        $params = $this->params;
+        unset($params['w']);
+        $payload = array_merge($params, $this->selector(), ['sizes' => implode(',', $sizes), 'format' => $format]);
+
+        $response = $this->client->requestBatchVariant($payload);
+        $body = (array) $response->json();
+        $enqueued = array_map('intval', (array) ($body['enqueued'] ?? $sizes));
+        $batchId = $response->header('X-Variant-Batch-ID') ?: null;
+        //Left out by TinyPeexi when the list is very long.
+        $names = json_decode($response->header('X-Variant-Names') ?: 'null', true);
+        $names = is_array($names) ? array_values(array_map('strval', $names)) : null;
+
+        $urls = [];
+        foreach ($enqueued as $width) {
+            $urls[$width] = $this->batchUrl($width, $format, $names, $batchId);
         }
 
-        $response = app('tinypeexi')->client ?? null;
+        return new VariantBatchDto((bool) ($body['ok'] ?? true), $this->sha, $this->assetId, $format, $enqueued, $batchId, $names, $urls);
+    }
 
-        // Use the client's internal HTTP to post to batch endpoint
-        $this->client->requestBatchVariant($payload);
+    /**
+     * A batch width's URL: by the name TinyPeexi gave it when known, else by
+     * the plain name and the batch id, which TinyPeexi maps to the real one.
+     *
+     * @param array<int, string>|null $names
+     */
+    protected function batchUrl(int $width, string $format, ?array $names, ?string $batchId): string
+    {
+        foreach ($names ?? [] as $name) {
+            if (str_starts_with($name, "w{$width}.") || str_starts_with($name, "w{$width}-")) {
+                return $this->client->deliveryUrl($this->sha, $name, $this->assetId, [], $this->tenant);
+            }
+        }
+
+        return $this->client->deliveryUrl($this->sha, self::basicName($width, $format), $this->assetId, ['batch_id' => $batchId], $this->tenant);
     }
 
     // =========================================================================
@@ -487,48 +554,73 @@ class VariantBuilder
     // =========================================================================
 
     /**
-     * Generate the variant by sending the request to aipeexi.
+     * Ask TinyPeexi to make the variant. It answers that it accepted the
+     * job, not that the variant is ready; until it is, the URL serves a
+     * smaller ready size or the original.
      *
-     * @return VariantDto
+     * @return VariantDto With the name TinyPeexi gave it, which for advanced
+     *         transforms is w{width}-{id}.{ext}, not w{width}.{ext}.
      * @throws TinyPeexiException
      */
     public function generate(): VariantDto
     {
-        $payload = array_merge(['sha' => $this->sha], $this->params);
+        //Sent even when not chosen, so the URL's format is the one made.
+        $format = strtolower($this->params['format'] ?? self::DEFAULT_FORMAT);
+        $payload = array_merge(['sha' => $this->sha], $this->params, $this->selector(), ['format' => $format]);
 
-        $this->client->requestVariant($payload);
-
-        // Build the delivery URL
-        $deliveryUrl = $this->buildDeliveryUrl();
-        $format = $this->params['format'] ?? 'webp';
-        $width = $this->params['w'] ?? null;
-        $name = $width ? "w{$width}.{$format}" : "original.{$format}";
+        $response = $this->client->requestVariant($payload);
+        $name = $response->header('X-Variant-Name') ?: $this->plainName();
+        $this->generatedName = $name;
 
         return new VariantDto(
             sha: $this->sha,
             name: $name,
             format: $format,
-            deliveryUrl: $deliveryUrl,
+            deliveryUrl: $this->client->deliveryUrl($this->sha, $name, $this->assetId, [], $this->tenant),
+            assetId: $this->assetId,
+            variantId: $response->header('X-Variant-ID') ?: null,
         );
     }
 
     /**
-     * Build the public delivery URL for the variant.
+     * The asset id to send, when one was chosen.
+     *
+     * @return array<string, string>
      */
-    protected function buildDeliveryUrl(): string
+    protected function selector(): array
     {
-        $baseUrl = rtrim($this->config['delivery_url'] ?? $this->config['api_url'] ?? 'http://localhost:8080', '/');
-        $tenant = $this->config['tenant_slug'] ?? 'dev';
-        $format = $this->params['format'] ?? 'webp';
-        $width = $this->params['w'] ?? null;
-        $name = $width ? "w{$width}.{$format}" : "original.{$format}";
-
-        return "{$baseUrl}/m/{$tenant}/{$this->sha}/{$name}";
+        return $this->assetId !== null ? ['asset_id' => $this->assetId] : [];
     }
 
     /**
-     * Get the current parameters array (useful for debugging).
+     * The plain name of a width in a format: w200.webp. JPEG is named .jpg,
+     * as TinyPeexi names it.
      */
+    public static function basicName(int $width, string $format): string
+    {
+        $extension = strtolower($format) === 'jpeg' ? 'jpg' : strtolower($format);
+
+        return "w{$width}.{$extension}";
+    }
+
+    /**
+     * This builder's width and format as a plain name, or 'original' with no width.
+     */
+    protected function plainName(): string
+    {
+        $width = $this->params['w'] ?? null;
+
+        return $width ? self::basicName((int) $width, $this->params['format'] ?? self::DEFAULT_FORMAT) : 'original';
+    }
+
+    /**
+     * The parameters set so far, by their API names (useful for debugging).
+     */
+    public function toArray(): array
+    {
+        return $this->params;
+    }
+
     /**
      * Set a raw transformation parameter by its API key.
      * Useful for helpers and dynamic array options.
@@ -545,7 +637,12 @@ class VariantBuilder
      */
     public function url(): string
     {
-        return $this->buildDeliveryUrl();
+        //After generate(), the name TinyPeexi gave it. Before, the plain
+        //w{width}.{format} name, which is right for a width and format
+        //alone: TinyPeexi names advanced transforms itself.
+        $name = $this->generatedName ?? $this->plainName();
+
+        return $this->client->deliveryUrl($this->sha, $name, $this->assetId, [], $this->tenant);
     }
 
     /**

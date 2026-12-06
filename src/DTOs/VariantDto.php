@@ -2,19 +2,41 @@
 
 namespace Tekkenking\TinyPeexi\DTOs;
 
+/**
+ * A variant TinyPeexi accepted to make. Accepting it doesn't mean it is
+ * ready: until it is, its URL serves a smaller ready size or the original.
+ */
 class VariantDto
 {
     public string $sha;
+
+    /** The name TinyPeexi gave it, such as w200.webp, or w200-<id>.webp for advanced transforms. */
     public string $name;
+
     public string $format;
+
     public string $deliveryUrl;
 
-    public function __construct(string $sha, string $name, string $format, string $deliveryUrl)
-    {
+    /** The upload it was made from, when one was chosen. */
+    public ?string $assetId;
+
+    /** TinyPeexi's id for this transform (X-Variant-ID). */
+    public ?string $variantId;
+
+    public function __construct(
+        string $sha,
+        string $name,
+        string $format,
+        string $deliveryUrl,
+        ?string $assetId = null,
+        ?string $variantId = null,
+    ) {
         $this->sha = $sha;
         $this->name = $name;
         $this->format = $format;
         $this->deliveryUrl = $deliveryUrl;
+        $this->assetId = $assetId;
+        $this->variantId = $variantId;
     }
 
     /**
