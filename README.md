@@ -8,6 +8,8 @@ TinyPeexi is a Laravel package that gives you a clean, fluent PHP API to interac
 
 ## 📦 Installation
 
+Requires **Laravel 12 or 13** on **PHP 8.2+**. On Laravel 10 or 11, stay on 1.1.1.
+
 ### 1. Require via Composer
 
 ```bash

@@ -4,6 +4,8 @@ All notable changes to `tekkenking/tinypeexi` are documented here.
 
 ## [Unreleased]
 
+**Requires Laravel 12 or 13, on PHP 8.2 or later.** Laravel 8 to 11 have reached end of life, and Composer now refuses to install them because of their unpatched security advisories. Apps on them stay on 1.1.1. Because of this, the release is 2.0.0.
+
 Upload references: every call can now say which upload of a file it means, as TinyPeexi requires once the same file is uploaded more than once.
 
 ### Added
@@ -14,7 +16,7 @@ Upload references: every call can now say which upload of a file it means, as Ti
 - **The variant's real name.** `generate()` reads `X-Variant-Name` and `X-Variant-ID`. Advanced transforms are named `w{width}-{id}.{ext}`, and `VariantDto` gains `assetId` and `variantId`.
 - **`batchResult()`** returns a `VariantBatchDto` with `ok`, `sha`, `assetId`, `format`, `enqueued`, `batchId`, `variantNames` and each width's URL. `batch()` still returns nothing.
 - **Clear errors.** `TinyPeexiException::status()` gives the HTTP status, and the message carries TinyPeexi's plain-text reason. `AmbiguousAssetException` (409) says to pass the asset id. `PartialUploadException` lists the files `uploadMany()` stored before a later request failed.
-- **Tests and CI**, on Laravel 10 to 13.
+- **Tests and CI**, on Laravel 12 and 13.
 
 ### Fixed
 
