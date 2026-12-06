@@ -8,6 +8,8 @@ TinyPeexi is a Laravel package that gives you a clean, fluent PHP API to interac
 
 ## 📦 Installation
 
+Requires **Laravel 12 or 13** on **PHP 8.2+**. On Laravel 10 or 11, stay on 1.1.1.
+
 ### 1. Require via Composer
 
 ```bash
@@ -42,16 +44,18 @@ use Tekkenking\TinyPeexi\Facades\TinyPeexi;
 // Upload an image
 $asset = TinyPeexi::upload($request->file('photo'));
 
-// Generate a 400px wide WebP variant
-$variant = TinyPeexi::variant($asset->sha)
+// Save both: the same file uploaded twice has the same sha but a new id
+$photo->update(['image_sha' => $asset->sha, 'image_asset_id' => $asset->id]);
+
+// Generate a 400px wide WebP variant of this upload
+$variant = TinyPeexi::variant($asset)   // or TinyPeexi::variant($sha, $assetId)
     ->resize(400)
     ->format('webp')
     ->quality(80)
     ->generate();
 
-// Get the public URL
 echo $variant->url();
-// => http://localhost:8080/a/dev/abc123.../w400.webp
+// => https://media.example.com/m/acme/abc123.../w400.webp?asset_id=1111...
 ```
 
 ---
@@ -60,39 +64,45 @@ echo $variant->url();
 
 ### Uploading Assets
 
-#### Upload from a Form Request
+#### Upload from a Form Request or a File Path
 
 ```php
 $asset = TinyPeexi::upload($request->file('image'));
-
-echo $asset->sha; // "a1b2c3d4e5f6..."
-```
-
-#### Upload from a File Path
-
-```php
 $asset = TinyPeexi::upload('/path/to/local/image.png');
-
-echo $asset->sha;
 ```
 
-The `upload()` method returns an `AssetDto` with the asset's `sha` (SHA-256 hash), which you'll use as the identifier for all future operations on this image.
+`upload()` returns an `AssetDto`:
+
+| Property | Example | Meaning |
+|---|---|---|
+| `$asset->sha` | `'a1b2c3…'` | The file's SHA-256. It names the file in every URL. |
+| `$asset->id` | `'1111…-5555'` | This upload's own id. **Keep it with the sha.** |
+| `$asset->tenant` | `'acme'` | The tenant that owns it. |
+| `$asset->status` | `'queued'` | `'queued'` for an image (stored; thumbnails being made), `'completed'` for any other file. Neither means it failed. |
+| `$asset->origKey` | `'acme/originals/…'` | TinyPeexi's internal storage key. Rarely needed. |
+
+Why keep the id: uploading the same file twice gives the same `sha` but a new `id`. With only the sha, TinyPeexi can't tell which upload you mean, and `delete()` or a variant answers with a 409. Pass the id, or the `AssetDto` itself, to `variant()`, `delete()`, `originalUrl()` and `thumbnailUrl()`.
 
 #### Uploading Multiple Files at Once
 
-TinyPeexi supports uploading multiple files in a single HTTP request (the backend defaults to a max of 10 files per request).
-
 ```php
-$files = $request->file('gallery_images'); // Array of UploadedFile
-
-$assets = TinyPeexi::uploadMany($files);
-
-foreach ($assets as $asset) {
-    echo $asset->sha . "\n";
-}
+$assets = TinyPeexi::uploadMany($request->file('gallery_images'));   // AssetDto[], in the order given
 ```
 
-The `uploadMany()` method returns an array of `AssetDto` objects.
+- TinyPeexi accepts at most 10 files per request, so `uploadMany()` sends any number in requests of 10 (`advanced.upload.max_files_per_request`).
+- Each request is all-or-nothing. If a later one fails, a `PartialUploadException` says so, and `$e->uploaded` holds the files already stored:
+
+```php
+use Tekkenking\TinyPeexi\Exceptions\PartialUploadException;
+
+try {
+    $assets = TinyPeexi::uploadMany($files);
+} catch (PartialUploadException $e) {
+    foreach ($e->uploaded as $stored) {
+        TinyPeexi::delete($stored);   // or keep them and retry the rest
+    }
+}
+```
 
 ---
 
@@ -124,6 +134,15 @@ Instantly apply predefined transformations from your `tinypeexi.php` config:
 <img src="{{ tinypeexi($product->image_sha, 'thumbnail') }}">
 ```
 
+#### Naming the upload
+Pass the upload's asset id as the third argument, so the image comes from that upload:
+
+```html
+<img src="{{ tinypeexi($product->image_sha, ['w' => 400], $product->image_asset_id) }}">
+```
+
+Echoing a builder makes no request. Its URL uses the plain `w{width}.{format}` name, which is right for a width and format alone. For other transforms (blur, crop, canvas…), call `->generate()` and use its `url()`: TinyPeexi gives those variants their own name.
+
 ---
 
 ### Bulk Asset Migration
@@ -143,23 +162,53 @@ php artisan tinypeexi:migrate \
 - `--ext`: Pipe-separated list of extensions to include.
 - `--starts-with`: Optional pipe-separated list of filename prefixes to include.
 - `--variants`: Optional pipe-separated list of variant dimensions to generate in the background (dispatches `GenerateTinyPeexiVariantJob`).
-- `--batch`: Number of originals to upload per HTTP request (default: 50).
+- `--batch`: Number of originals to upload per batch (default: 50). They are sent 10 per request, TinyPeexi's limit.
+
+The CSV records each file's sha and its asset id, and the queued variant jobs carry the asset id. If a batch fails part way, the files stored before the failure are recorded, so a re-run doesn't upload them twice.
+
+---
+
+### Displaying an Image
+
+```php
+TinyPeexi::originalUrl($asset);                     // .../m/acme/{sha}/original?asset_id=...
+TinyPeexi::thumbnailUrl($asset);                    // .../m/acme/{sha}/w120.webp?asset_id=...
+TinyPeexi::thumbnailUrl($sha, $assetId, 300, 'jpeg'); // .../w300.jpg?asset_id=...
+```
+
+These make no request. Use the thumbnail URL straight after uploading: until the thumbnail is ready, TinyPeexi serves a smaller ready size or the original.
 
 ---
 
 ### Deleting Assets
 
 ```php
-TinyPeexi::delete($sha);
+TinyPeexi::delete($asset);             // the AssetDto
+TinyPeexi::delete($sha, $assetId);     // or its sha and asset id
 ```
 
-Returns `true` on success, throws `TinyPeexiException` on failure.
+- Returns `true` (TinyPeexi answers 204). Anything else throws a `TinyPeexiException` with the HTTP status and TinyPeexi's reason.
+- It removes that one upload, with its variants. Another upload of the same file is left alone, and shared storage isn't necessarily erased at once.
+- Without the asset id, TinyPeexi can only tell which upload you mean when the file was uploaded once. Otherwise it answers 409, and an `AmbiguousAssetException` is thrown. It is never retried.
 
 ---
 
 ### Generating Variants
 
-The heart of TinyPeexi is the **fluent Variant Builder**. You start with `TinyPeexi::variant($sha)` and chain methods to describe the transformation you want.
+The heart of TinyPeexi is the **fluent Variant Builder**. You start with `TinyPeexi::variant($asset)` (or `TinyPeexi::variant($sha, $assetId)`) and chain methods to describe the transformation you want.
+
+`generate()` asks TinyPeexi to make the variant and returns a `VariantDto`:
+
+```php
+$variant->name;        // 'w800.jpg', or 'w800-<id>.webp' for advanced transforms
+$variant->url();       // its delivery URL, with the asset id
+$variant->assetId;     // the upload it was made from
+$variant->variantId;   // TinyPeexi's id for this transform
+```
+
+- TinyPeexi accepts the job and answers at once: **accepted isn't ready.** Until it is, the URL serves a smaller ready size or the original.
+- The name comes from TinyPeexi. A width and format alone give `w800.webp`; any other transform gives `w800-<id>.webp`. Always use `$variant->url()`; don't build the name yourself.
+- With no `format()`, `webp` is sent. (TinyPeexi's own default is png.)
 
 #### Basic Resize
 
@@ -317,7 +366,7 @@ $variant = TinyPeexi::variant($sha)
     ->generate();
 
 echo $variant->url();
-// => http://localhost:8080/a/dev/abc123.../w800.jpg
+// => https://media.example.com/m/acme/abc123.../w800.jpg?asset_id=...
 ```
 
 #### Using the Shorthand Helper
@@ -424,12 +473,20 @@ You can define as many presets as you need (e.g., `hero_banner`, `avatar`, `og_i
 Generate multiple sizes at once:
 
 ```php
-TinyPeexi::variant($sha)->batch(
+$batch = TinyPeexi::variant($asset)->sharpen(1.2)->batchResult(
     sizes: [400, 800, 1200],
     format: 'webp',
 );
-// Queues: w400.webp, w800.webp, w1200.webp
+
+$batch->enqueued;       // [400, 800, 1200]
+$batch->batchId;        // TinyPeexi's id for the batch
+$batch->variantNames;   // the names TinyPeexi gave them, or null for a very large batch
+$batch->url(800);       // that width's delivery URL
 ```
+
+The builder's other transforms apply to every width. Each URL uses the name TinyPeexi returned, or, when it left the names out, the plain name with the `batch_id`, which TinyPeexi maps to the real one.
+
+`->batch($sizes, $format)` still works and returns nothing.
 
 ---
 
@@ -444,7 +501,8 @@ TinyPeexi::variant($sha)->batch(
 | `gif`  | `.gif`    | Animated images                |
 | `tiff` | `.tiff`   | Print-quality                  |
 | `ico`  | `.ico`    | Favicons                       |
-| `svg`  | `.svg`    | Vector graphics                |
+
+`svg` isn't an output format: TinyPeexi refuses it.
 
 ---
 
@@ -518,7 +576,7 @@ public function updateAvatar(Request $request)
     $asset = TinyPeexi::upload($request->file('avatar'));
 
     // Generate a small square avatar
-    $variant = TinyPeexi::variant($asset->sha)
+    $variant = TinyPeexi::variant($asset)
         ->resize(200, 200)
         ->fit('cover')
         ->crop('face')
@@ -542,16 +600,17 @@ public function storeProduct(Request $request)
     $asset = TinyPeexi::upload($request->file('photo'));
 
     // Professional product shot with white background
-    $main = TinyPeexi::variant($asset->sha)->ecommerceVariant();
+    $main = TinyPeexi::variant($asset)->ecommerceVariant();
 
     // Also create a thumbnail
-    $thumb = TinyPeexi::variant($asset->sha)
+    $thumb = TinyPeexi::variant($asset)
         ->preset('thumbnail')
         ->generate();
 
     Product::create([
         'name'          => $request->name,
         'image_sha'     => $asset->sha,
+        'image_asset_id'=> $asset->id,
         'image_url'     => $main->url(),
         'thumbnail_url' => $thumb->url(),
     ]);
@@ -566,17 +625,17 @@ public function storeProduct(Request $request)
 $asset = TinyPeexi::upload($request->file('hero'));
 
 // Generate multiple sizes for responsive <picture> element
-TinyPeexi::variant($asset->sha)->batch(
+TinyPeexi::variant($asset)->batch(
     sizes: [400, 800, 1200, 1600],
     format: 'webp',
 );
 
 // In your Blade template:
 // <picture>
-//   <source srcset="/a/dev/{sha}/w400.webp 400w,
-//                   /a/dev/{sha}/w800.webp 800w,
-//                   /a/dev/{sha}/w1200.webp 1200w,
-//                   /a/dev/{sha}/w1600.webp 1600w"
+//   <source srcset="/m/acme/{sha}/w400.webp 400w,
+//                   /m/acme/{sha}/w800.webp 800w,
+//                   /m/acme/{sha}/w1200.webp 1200w,
+//                   /m/acme/{sha}/w1600.webp 1600w"
 //           type="image/webp">
 // </picture>
 ```
@@ -588,7 +647,7 @@ $watermarkAsset = TinyPeexi::upload('/path/to/blog-watermark.png');
 
 $asset = TinyPeexi::upload($request->file('blog_image'));
 
-$variant = TinyPeexi::variant($asset->sha)
+$variant = TinyPeexi::variant($asset)
     ->resize(1200)
     ->format('jpeg')
     ->quality(85)
@@ -605,7 +664,7 @@ $variant = TinyPeexi::variant($asset->sha)
 
 ## 🔧 Error Handling
 
-All errors throw `TinyPeexiException`:
+Every failure throws a `TinyPeexiException`. `$e->status()` is the HTTP status (0 when TinyPeexi couldn't be reached), and the message carries TinyPeexi's reason:
 
 ```php
 use Tekkenking\TinyPeexi\Exceptions\TinyPeexiException;
@@ -613,28 +672,53 @@ use Tekkenking\TinyPeexi\Exceptions\TinyPeexiException;
 try {
     $asset = TinyPeexi::upload($request->file('image'));
 } catch (TinyPeexiException $e) {
-    Log::error('TinyPeexi upload failed', [
-        'message' => $e->getMessage(),
-        'code'    => $e->getCode(),
-    ]);
+    // e.g. "Upload failed (HTTP 415): unsupported file type: text/x-php"
+    Log::error('TinyPeexi upload failed', ['status' => $e->status(), 'message' => $e->getMessage()]);
 
     return back()->withErrors(['image' => 'Image upload failed. Please try again.']);
 }
 ```
 
+Two kinds say more:
+
+| Exception | When |
+|---|---|
+| `AmbiguousAssetException` (409) | The file was uploaded more than once and no asset id was given. Pass it. |
+| `PartialUploadException` | `uploadMany()` failed after its first request. `$e->uploaded` holds the files stored. |
+
+Retries (`advanced.retries`, 3 by default):
+
+- **Uploads** are retried only when TinyPeexi refused them before storing anything (429, 503). A lost connection isn't retried, since the file may have been stored and sending it again would store it twice.
+- **Deletes and variants** are also retried on a lost connection and on 500, 502 and 504.
+- **A refusal** (400, 402, 404, 409, 413, 415…) is never retried.
+
 ---
 
 ## 🧪 Testing
 
-When writing tests, you can mock the TinyPeexi facade:
+Fake TinyPeexi's answers with Laravel's `Http::fake()`. An upload answers with a list, one item per file:
 
 ```php
-use Tekkenking\TinyPeexi\Facades\TinyPeexi;
+use Illuminate\Support\Facades\Http;
+
+Http::fake([
+    '*/v1/assets' => Http::response([[
+        'id' => '11111111-2222-4333-8444-555555555555',
+        'tenant' => 'acme',
+        'sha256' => str_repeat('a', 64),
+        'status' => 'queued',
+        'orig_key' => 'acme/originals/1',
+    ]]),
+    '*/v1/variants*' => Http::response(['ok' => true], 200, ['X-Variant-Name' => 'w400.webp']),
+]);
+```
+
+Or mock the facade:
+
+```php
 use Tekkenking\TinyPeexi\DTOs\AssetDto;
 
-TinyPeexi::shouldReceive('upload')
-    ->once()
-    ->andReturn(new AssetDto('fake_sha_256_hash'));
+TinyPeexi::shouldReceive('upload')->once()->andReturn(new AssetDto('fake_sha', 'fake-asset-id', 'acme', 'queued'));
 ```
 
 ---
@@ -643,10 +727,13 @@ TinyPeexi::shouldReceive('upload')
 
 | Method                     | Description                              |
 |----------------------------|------------------------------------------|
-| `TinyPeexi::upload($file)` | Upload an image, returns `AssetDto`     |
-| `TinyPeexi::uploadMany(array $files)` | Upload multiple images, returns `AssetDto[]` |
-| `TinyPeexi::delete($sha)`  | Delete an asset                          |
-| `TinyPeexi::variant($sha)` | Start building a variant                 |
+| `TinyPeexi::upload($file)` | Upload a file, returns `AssetDto` (`sha`, `id`, `tenant`, `status`, `origKey`) |
+| `TinyPeexi::uploadMany(array $files)` | Upload several, 10 per request, returns `AssetDto[]` |
+| `TinyPeexi::delete($asset)` / `delete($sha, $assetId)` | Delete one upload, returns `true` |
+| `TinyPeexi::variant($asset)` / `variant($sha, $assetId)` | Start building a variant |
+| `TinyPeexi::originalUrl($asset)` | The original's URL |
+| `TinyPeexi::thumbnailUrl($asset, null, $w = 120, $fmt = 'webp')` | A thumbnail's URL |
+| `->forAsset($assetOrId)`   | Make the variant from this upload         |
 | `->resize($w, $h?)`        | Set target dimensions                    |
 | `->fit($mode)`             | Set fit mode                              |
 | `->dpr($ratio)`            | Set device pixel ratio                    |
@@ -674,8 +761,10 @@ TinyPeexi::shouldReceive('upload')
 | `->ecommerceVariant(...)`  | Shorthand for e-commerce variant          |
 | `->watermark(...)`         | Add image watermark                       |
 | `->preset($name)`          | Apply a config preset                     |
-| `->batch($sizes, $fmt?)`  | Generate multiple sizes                   |
-| `->generate()`             | Execute and return `VariantDto`           |
+| `->batch($sizes, $fmt?)`  | Generate multiple sizes (returns nothing) |
+| `->batchResult($sizes, $fmt?)` | Same, returns `VariantBatchDto` with each width's URL |
+| `->generate()`             | Execute and return `VariantDto` (`name`, `url()`, `assetId`, `variantId`) |
+| `->url()`                  | The URL, without a request                |
 | `->toArray()`              | Debug: get params as array                |
 
 ---

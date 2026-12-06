@@ -28,7 +28,7 @@ return [
     |--------------------------------------------------------------------------
     |
     | Your tenant/workspace slug on the aipeexi instance. Used to properly route
-    | requests and generate clean public URLs like /a/{tenant_slug}/{sha}/w400.jpg
+    | requests and generate clean public URLs like /m/{tenant_slug}/{sha}/w400.jpg
     |
     */
     'tenant_slug' => env('TINYPEEXI_TENANT_SLUG', 'dev'),
@@ -64,6 +64,9 @@ return [
 
         // Default upload constraints and behaviors
         'upload' => [
+            // Files sent per upload request by uploadMany(); TinyPeexi accepts at most 10
+            'max_files_per_request' => env('TINYPEEXI_MAX_FILES_PER_REQUEST', 10),
+
             // The maximum size (in bytes) a single uploaded file can be
             'max_filesize_bytes' => env('TINYPEEXI_MAX_UPLOAD_SIZE', 26214400), // 25MB
 
