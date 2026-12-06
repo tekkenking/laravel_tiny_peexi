@@ -4,6 +4,8 @@ All notable changes to `tekkenking/tinypeexi` are documented here.
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-07
+
 **Requires Laravel 12 or 13, on PHP 8.2 or later.** Laravel 8 to 11 have reached end of life, and Composer now refuses to install them because of their unpatched security advisories. Apps on them stay on 1.1.1. Because of this, the release is 2.0.0.
 
 Upload references: every call can now say which upload of a file it means, as TinyPeexi requires once the same file is uploaded more than once.
