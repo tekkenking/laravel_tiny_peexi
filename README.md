@@ -693,3 +693,8 @@ Pull requests are welcome! Please open an issue first to discuss what you'd like
 ---
 
 **Built with ❤️ for Laravel developers by [tekkenking](https://github.com/tekkenking).**
+
+
+## Laravel 11 compatibility backport
+
+See [BACKWARD_COMPATIBILITY.md](BACKWARD_COMPATIBILITY.md) for the reference-aware APIs, preserved legacy signatures and release limitations.
