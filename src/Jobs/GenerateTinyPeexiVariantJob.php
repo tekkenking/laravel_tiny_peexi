@@ -38,7 +38,9 @@ class GenerateTinyPeexiVariantJob implements ShouldQueue
      */
     public function handle(TinyPeexiClient $client): void
     {
-        $builder = $client->variantForAsset($this->sha, $this->assetId);
+        $builder = $this->assetId === null
+            ? $client->variant($this->sha)
+            : $client->variantForAsset($this->sha, $this->assetId);
 
         foreach ($this->params as $key => $value) {
             $builder->setRawParam($key, $value);

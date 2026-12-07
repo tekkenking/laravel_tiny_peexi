@@ -14,8 +14,9 @@ class LegacyClient extends TinyPeexiClient
 {
     public array $variants = [];
     public array $batches = [];
+    public int $legacyVariantCalls = 0;
     public function delete(string $sha): bool { return true; }
-    public function variant(string $sha): VariantBuilder { return parent::variant($sha); }
+    public function variant(string $sha): VariantBuilder { $this->legacyVariantCalls++; return parent::variant($sha); }
     public function requestVariant(array $payload): void { $this->variants[] = $payload; }
     public function requestBatchVariant(array $payload): void { $this->batches[] = $payload; }
 }
@@ -71,5 +72,14 @@ class BackwardCompatibilityTest extends TestCase
         $this->assertSame($a->sha, $b->sha);
         $this->assertNotSame($a->id, $b->id);
         $this->assertNotSame($client->thumbnailUrl($a), $client->thumbnailUrl($b));
+    }
+    public function test_jobs_without_reference_ids_still_call_the_legacy_variant_override(): void
+    {
+        Http::fake();
+        $client = new LegacyClient(config('tinypeexi'));
+        (new \Tekkenking\TinyPeexi\Jobs\GenerateTinyPeexiVariantJob(self::SHA, ['w' => 200]))->handle($client);
+        $this->assertSame(1, $client->legacyVariantCalls);
+        $this->assertCount(1, $client->variants);
+        Http::assertNothingSent();
     }
 }
