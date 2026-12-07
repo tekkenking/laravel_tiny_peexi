@@ -16,16 +16,21 @@ class GenerateTinyPeexiVariantJob implements ShouldQueue
     public string $sha;
     public array $params;
 
+    /** The upload to make the variant from. Null for jobs queued before it existed. */
+    public ?string $assetId = null;
+
     /**
      * Create a new job instance.
      *
      * @param string $sha
      * @param array $params E.g. ['w' => 800, 'h' => 900]
+     * @param string|null $assetId The upload's asset id (AssetDto::$id)
      */
-    public function __construct(string $sha, array $params)
+    public function __construct(string $sha, array $params, ?string $assetId = null)
     {
         $this->sha = $sha;
         $this->params = $params;
+        $this->assetId = $assetId;
     }
 
     /**
@@ -33,7 +38,9 @@ class GenerateTinyPeexiVariantJob implements ShouldQueue
      */
     public function handle(TinyPeexiClient $client): void
     {
-        $builder = $client->variant($this->sha);
+        $builder = $this->assetId === null
+            ? $client->variant($this->sha)
+            : $client->variantForAsset($this->sha, $this->assetId);
 
         foreach ($this->params as $key => $value) {
             $builder->setRawParam($key, $value);

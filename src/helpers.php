@@ -1,5 +1,6 @@
 <?php
 
+use Tekkenking\TinyPeexi\DTOs\AssetDto;
 use Tekkenking\TinyPeexi\Facades\TinyPeexi;
 use Tekkenking\TinyPeexi\Services\VariantBuilder;
 
@@ -7,13 +8,16 @@ if (!function_exists('tinypeexi')) {
     /**
      * Generate a TinyPeexi variant quickly inline, perfect for Blade templates.
      *
-     * @param string $sha The SHA hash of the asset
+     * @param string|AssetDto $sha The SHA hash of the asset, or the asset itself
      * @param string|array|null $options A preset name (string) or an array of parameters
+     * @param string|null $assetId The upload's asset id, when the same file may be uploaded more than once
      * @return VariantBuilder
      */
-    function tinypeexi(string $sha, string|array|null $options = null): VariantBuilder
+    function tinypeexi(string|AssetDto $sha, string|array|null $options = null, ?string $assetId = null): VariantBuilder
     {
-        $builder = TinyPeexi::variant($sha);
+        $builder = $assetId !== null || $sha instanceof AssetDto
+            ? TinyPeexi::variantForAsset($sha, $assetId)
+            : TinyPeexi::variant($sha);
 
         if (is_string($options)) {
             // Apply a preset

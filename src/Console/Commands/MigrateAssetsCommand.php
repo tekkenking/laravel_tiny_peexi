@@ -5,6 +5,8 @@ namespace Tekkenking\TinyPeexi\Console\Commands;
 use Illuminate\Console\Command;
 use Symfony\Component\Finder\Finder;
 use Tekkenking\TinyPeexi\Jobs\GenerateTinyPeexiVariantJob;
+use Tekkenking\TinyPeexi\DTOs\AssetDto;
+use Tekkenking\TinyPeexi\Exceptions\PartialUploadException;
 use Tekkenking\TinyPeexi\Services\TinyPeexiClient;
 
 class MigrateAssetsCommand extends Command
@@ -35,94 +37,41 @@ class MigrateAssetsCommand extends Command
      */
     public function handle(TinyPeexiClient $client)
     {
-        // 1. Parsing Inputs
         $paths = $this->parsePipeOption($this->option('path'));
-        $exts = $this->parsePipeOption($this->option('ext'));
-        $startsWith = $this->parsePipeOption($this->option('starts-with'));
-        $variantsOpt = $this->option('variants');
-        $batchSize = (int) $this->option('batch');
-
         if (empty($paths)) {
             $this->error('Please provide at least one --path');
             return 1;
         }
 
-        $variantConfigs = $this->parseVariants($variantsOpt);
+        $variantConfigs = $this->parseVariants($this->option('variants'));
+        $batchSize = max(1, (int) $this->option('batch'));
 
-        // 2. Idempotency & State Tracking
+        // Idempotency: files already in the CSV are skipped.
         $this->info("Initializing state tracker...");
         $processedFiles = $this->loadProcessedFiles();
         $this->info("Found " . count($processedFiles) . " previously processed files.");
 
-        $csvAbsolutePath = storage_path('app/' . $this->csvPath);
-
-        // Ensure storage directory exists
-        if (!is_dir(dirname($csvAbsolutePath))) {
-            mkdir(dirname($csvAbsolutePath), 0755, true);
-        }
-
-        $csvHandle = fopen($csvAbsolutePath, 'a');
-        if ($csvHandle === false) {
-            $this->error("Failed to open CSV for writing: {$csvAbsolutePath}");
+        $csvHandle = $this->openTracker(count($processedFiles) === 0);
+        if ($csvHandle === null) {
             return 1;
         }
 
-        // Write CSV header if empty
-        if (count($processedFiles) === 0 && filesize($csvAbsolutePath) === 0) {
-            fputcsv($csvHandle, ['Original name', 'Sha name', 'Time of success']);
-        }
-
-        // 3. Scanning & Filtering
         $this->info("Scanning directories...");
-        $finder = new Finder();
-        $finder->files()->in($paths);
+        [$batch, $totalUploaded, $totalFailed, $totalSkipped] = [[], 0, 0, 0];
 
-        if (!empty($exts)) {
-            foreach ($exts as $ext) {
-                // Ignore the dot if users provided .jpg
-                $finder->name('*.' . ltrim($ext, '.'));
-            }
-        }
-
-        $batch = [];
-        $totalUploaded = 0;
-        $totalFailed = 0;
-        $totalSkipped = 0;
-
-        foreach ($finder as $file) {
-            $realPath = $file->getRealPath();
-            $filename = $file->getFilename();
-
-            // Filter by prefix
-            if (!empty($startsWith)) {
-                $matchesPrefix = false;
-                foreach ($startsWith as $prefix) {
-                    if (str_starts_with($filename, $prefix)) {
-                        $matchesPrefix = true;
-                        break;
-                    }
-                }
-                if (!$matchesPrefix) {
-                    continue; // Skip silently
-                }
-            }
-
-            // 4. Skipping Completed Files
+        foreach ($this->filesToMigrate($paths) as $realPath) {
             if (isset($processedFiles[$realPath])) {
                 $totalSkipped++;
                 continue;
             }
 
             $batch[] = $realPath;
-
-            // 5. Batch Uploading
             if (count($batch) >= $batchSize) {
                 $this->processBatch($client, $batch, $variantConfigs, $csvHandle, $totalUploaded, $totalFailed);
                 $batch = [];
             }
         }
 
-        // Process any remaining files
         if (count($batch) > 0) {
             $this->processBatch($client, $batch, $variantConfigs, $csvHandle, $totalUploaded, $totalFailed);
         }
@@ -131,12 +80,61 @@ class MigrateAssetsCommand extends Command
 
         $this->newLine();
         $this->info("Migration completed.");
-        $this->table(
-            ['Uploaded', 'Skipped', 'Failed'],
-            [[$totalUploaded, $totalSkipped, $totalFailed]]
-        );
+        $this->table(['Uploaded', 'Skipped', 'Failed'], [[$totalUploaded, $totalSkipped, $totalFailed]]);
 
         return 0;
+    }
+
+    /**
+     * Open the CSV that records each migrated file, writing its header
+     * when it is new.
+     *
+     * @return resource|null
+     */
+    protected function openTracker(bool $nothingProcessed)
+    {
+        $csvAbsolutePath = storage_path('app/' . $this->csvPath);
+
+        if (!is_dir(dirname($csvAbsolutePath))) {
+            mkdir(dirname($csvAbsolutePath), 0755, true);
+        }
+
+        $csvHandle = fopen($csvAbsolutePath, 'a');
+        if ($csvHandle === false) {
+            $this->error("Failed to open CSV for writing: {$csvAbsolutePath}");
+            return null;
+        }
+
+        if ($nothingProcessed && filesize($csvAbsolutePath) === 0) {
+            fputcsv($csvHandle, ['Original name', 'Sha name', 'Time of success', 'Asset id']);
+        }
+
+        return $csvHandle;
+    }
+
+    /**
+     * Every file under the paths with one of the --ext extensions and, when
+     * given, one of the --starts-with prefixes.
+     *
+     * @return \Generator<int, string>
+     */
+    protected function filesToMigrate(array $paths): \Generator
+    {
+        $finder = (new Finder())->files()->in($paths);
+
+        foreach ($this->parsePipeOption($this->option('ext')) as $ext) {
+            // Ignore the dot if users provided .jpg
+            $finder->name('*.' . ltrim($ext, '.'));
+        }
+
+        $prefixes = $this->parsePipeOption($this->option('starts-with'));
+
+        foreach ($finder as $file) {
+            $matches = $prefixes === [] || array_filter($prefixes, fn ($prefix) => str_starts_with($file->getFilename(), $prefix)) !== [];
+            if ($matches) {
+                yield $file->getRealPath();
+            }
+        }
     }
 
     protected function processBatch(
@@ -151,33 +149,44 @@ class MigrateAssetsCommand extends Command
 
         try {
             $uploadedAssets = $client->uploadMany($batchPaths);
+        } catch (PartialUploadException $e) {
+            //Those stored before the failure are recorded, so a re-run skips them.
+            $this->error("Upload batch failed part way: " . $e->getMessage());
+            $this->recordUploads($e->uploaded, $batchPaths, $variantConfigs, $csvHandle);
+            $totalUploaded += count($e->uploaded);
+            $totalFailed += count($batchPaths) - count($e->uploaded);
 
-            if (count($uploadedAssets) !== count($batchPaths)) {
-                $this->warn("Warning: Received " . count($uploadedAssets) . " assets but uploaded " . count($batchPaths) . ". Skipping tracking for this batch due to mismatch.");
-                $totalFailed += count($batchPaths);
-                return;
-            }
-
-            // 6. CSV Tracking (Appending) and 7. Queued Variants
-            foreach ($uploadedAssets as $index => $assetDto) {
-                $originalPath = $batchPaths[$index] ?? null;
-                $sha = $assetDto->sha;
-
-                fputcsv($csvHandle, [
-                    $originalPath,
-                    $sha,
-                    now()->toDateTimeString()
-                ]);
-                $totalUploaded++;
-
-                // Dispatch background jobs for variants
-                foreach ($variantConfigs as $params) {
-                    GenerateTinyPeexiVariantJob::dispatch($sha, $params);
-                }
-            }
+            return;
         } catch (\Exception $e) {
             $this->error("Upload batch failed: " . $e->getMessage());
             $totalFailed += count($batchPaths);
+
+            return;
+        }
+
+        $this->recordUploads($uploadedAssets, $batchPaths, $variantConfigs, $csvHandle);
+        $totalUploaded += count($uploadedAssets);
+    }
+
+    /**
+     * Record each stored file in the CSV, and queue its variants with the
+     * upload's asset id. TinyPeexi returns the files in the order sent.
+     *
+     * @param array<int, AssetDto> $assets
+     */
+    protected function recordUploads(array $assets, array $batchPaths, array $variantConfigs, $csvHandle): void
+    {
+        foreach ($assets as $index => $assetDto) {
+            fputcsv($csvHandle, [
+                $batchPaths[$index] ?? null,
+                $assetDto->sha,
+                now()->toDateTimeString(),
+                $assetDto->id,
+            ]);
+
+            foreach ($variantConfigs as $params) {
+                GenerateTinyPeexiVariantJob::dispatch($assetDto->sha, $params, $assetDto->id);
+            }
         }
     }
 
